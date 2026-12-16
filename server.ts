@@ -56,6 +56,50 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
   throw lastError;
 }
 
+// Call Gemini Interactions API with automatic fallback between valid free-tier models on 404/429
+async function createInteractionWithFallback(
+  gemini: GoogleGenAI,
+  params: {
+    input: any;
+    response_format?: { type: 'text'; mime_type: 'application/json' };
+  }
+) {
+  const candidates: Array<{ model: string; thinking: 'minimal' | 'low' }> = [
+    { model: 'gemini-3.5-flash-lite', thinking: 'minimal' },
+    { model: 'gemini-4-hydrogen', thinking: 'low' },
+  ];
+
+  let lastError: any;
+  for (let i = 0; i < candidates.length; i++) {
+    const { model, thinking } = candidates[i];
+    try {
+      return await withRetry(
+        () =>
+          gemini.interactions.create({
+            model,
+            input: params.input,
+            generation_config: { thinking_level: thinking },
+            store: false,
+            ...(params.response_format ? { response_format: params.response_format } : {}),
+          }),
+        i === 0 ? 2 : 2
+      );
+    } catch (err: any) {
+      lastError = err;
+      const status = err?.status || err?.code;
+      const msg = String(err?.message || '');
+      const shouldTryFallback =
+        status === 404 ||
+        status === 429 ||
+        /404|NOT_FOUND|429|rate limit|RESOURCE_EXHAUSTED/i.test(msg);
+      if (!shouldTryFallback || i === candidates.length - 1) {
+        throw err;
+      }
+    }
+  }
+  throw lastError;
+}
+
 // Keep long-running JSON responses alive through deployment load balancers/proxies
 // by periodically flushing leading RFC-8259 whitespace (ignored by JSON.parse).
 function startJsonKeepAlive(res: Response) {
@@ -285,18 +329,13 @@ Format your response as strict JSON:
       text: promptText,
     });
 
-    const response = await withRetry(() =>
-      gemini.interactions.create({
-        model: 'gemini-3.5-flash-lite',
-        input: inputParts,
-        generation_config: { thinking_level: 'minimal' },
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-        },
-      })
-    );
+    const response = await createInteractionWithFallback(gemini, {
+      input: inputParts,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+      },
+    });
 
     const outputText = response.output_text || '{}';
     const parsed = safeParseJson(outputText, {
@@ -414,18 +453,13 @@ ${hasRichText ? materialText.slice(0, 22000) : 'See attached document/image'}`;
           }
           inputItems.push({ type: 'text', text: prompt });
 
-          const interaction = await withRetry(() =>
-            gemini.interactions.create({
-              model: 'gemini-3.5-flash-lite',
-              input: inputItems,
-              generation_config: { thinking_level: 'minimal' },
-              store: false,
-              response_format: {
-                type: 'text',
-                mime_type: 'application/json',
-              },
-            })
-          );
+          const interaction = await createInteractionWithFallback(gemini, {
+            input: inputItems,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+            },
+          });
           resultText = interaction.output_text || '[]';
         }
 
@@ -571,18 +605,13 @@ ${hasRichText ? materialText.slice(0, 30000) : 'See attached file'}`;
       }
       inputItems.push({ type: 'text', text: flashcardPrompt });
 
-      const response = await withRetry(() =>
-        gemini.interactions.create({
-          model: 'gemini-3.5-flash-lite',
-          input: inputItems,
-          generation_config: { thinking_level: 'minimal' },
-          store: false,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-          },
-        })
-      );
+      const response = await createInteractionWithFallback(gemini, {
+        input: inputItems,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+        },
+      });
       resultText = response.output_text || '[]';
     }
 

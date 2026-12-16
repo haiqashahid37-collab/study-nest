@@ -10,6 +10,25 @@ async function parseJsonResponse(res: Response, fallbackMessage: string): Promis
   }
 
   if (!res.ok) {
+    if (res.status === 404 && !data?.error) {
+      try {
+        const healthRes = await fetch('/api/health');
+        const healthText = await healthRes.text();
+        const healthJson = healthText.trim() ? JSON.parse(healthText) : null;
+        if (!healthRes.ok || !healthJson?.ok) {
+          throw new Error(
+            'Backend API server is not running on this deployment (HTTP 404). Make sure the app is published as a full-stack Node server (npm run build + npm start), not static-only hosting.'
+          );
+        }
+      } catch (healthErr: any) {
+        if (healthErr?.message?.includes('Backend API server is not running')) {
+          throw healthErr;
+        }
+        throw new Error(
+          'Backend API server is unreachable on this deployment (HTTP 404). Make sure the app is published as a full-stack Node server (npm run build + npm start), not static-only hosting.'
+        );
+      }
+    }
     throw new Error(data?.error || `${fallbackMessage} (HTTP ${res.status})`);
   }
 
