@@ -1,0 +1,6 @@
+{
+  "name": "StudyNest",
+  "description": "Turns study material into exam-quality MCQs and flashcards with an AI tutor, mistake log, diary, and difficulty levels.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
