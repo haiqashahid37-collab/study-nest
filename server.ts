@@ -1,4 +1,5 @@
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { Request, Response } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -10,7 +11,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 // Increase payload limit for PDF and image base64 uploads
 app.use(express.json({ limit: '35mb' }));
@@ -18,15 +19,75 @@ app.use(express.urlencoded({ extended: true, limit: '35mb' }));
 
 // Helper to initialize GoogleGenAI safely
 function getGeminiClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return null;
+  const rawKey = process.env.GEMINI_API_KEY || process.env.API_KEY || '';
+  const apiKey = rawKey.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
   return new GoogleGenAI({
     apiKey,
     httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
   });
 }
 
-// Clean and parse JSON from AI responses (handles ```json fences and object wrappers)
+// Retry helper with exponential backoff for transient rate limits / gateway blips
+async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+  let lastError: any;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      lastError = err;
+      const status = err?.status || err?.code;
+      const msg = String(err?.message || '');
+      const isRetryable =
+        status === 429 ||
+        status === 503 ||
+        status === 502 ||
+        status === 500 ||
+        /429|503|502|ECONNRESET|ETIMEDOUT|fetch failed|rate limit/i.test(msg);
+
+      if (!isRetryable || attempt === maxAttempts) {
+        throw err;
+      }
+
+      const delayMs = Math.min(1200 * Math.pow(2, attempt - 1) + Math.random() * 400, 6000);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastError;
+}
+
+// Keep long-running JSON responses alive through deployment load balancers/proxies
+// by periodically flushing leading RFC-8259 whitespace (ignored by JSON.parse).
+function startJsonKeepAlive(res: Response) {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const timer = setInterval(() => {
+    try {
+      if (!res.writableEnded) {
+        res.write(' ');
+      }
+    } catch {
+      // Ignore write after close
+    }
+  }, 4000);
+
+  return {
+    sendJson(payload: unknown) {
+      clearInterval(timer);
+      if (!res.writableEnded) {
+        res.end(JSON.stringify(payload));
+      }
+    },
+    stop() {
+      clearInterval(timer);
+    },
+  };
+}
+
+// Clean and parse JSON from AI responses (handles ```json fences, wrappers, and truncated arrays)
 function safeParseJson<T>(rawText: string, fallback: T): T {
   try {
     let clean = rawText.trim();
@@ -43,17 +104,34 @@ function safeParseJson<T>(rawText: string, fallback: T): T {
 
     if (firstBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) {
       startIdx = firstBracket;
-      endIdx = clean.lastIndexOf(']') + 1;
+      const lastBracket = clean.lastIndexOf(']');
+      endIdx = lastBracket > firstBracket ? lastBracket + 1 : clean.length;
     } else if (firstBrace !== -1) {
       startIdx = firstBrace;
-      endIdx = clean.lastIndexOf('}') + 1;
+      const lastBrace = clean.lastIndexOf('}');
+      endIdx = lastBrace > firstBrace ? lastBrace + 1 : clean.length;
     }
 
     if (startIdx >= 0 && endIdx > startIdx) {
       clean = clean.slice(startIdx, endIdx);
     }
 
-    return JSON.parse(clean);
+    try {
+      return JSON.parse(clean);
+    } catch {
+      // Attempt salvage if an array was truncated mid-way
+      if (clean.startsWith('[')) {
+        const lastCompleteObj = clean.lastIndexOf('},');
+        if (lastCompleteObj > 1) {
+          return JSON.parse(clean.slice(0, lastCompleteObj + 1) + ']');
+        }
+        const lastSingleObj = clean.lastIndexOf('}');
+        if (lastSingleObj > 1) {
+          return JSON.parse(clean.slice(0, lastSingleObj + 1) + ']');
+        }
+      }
+      throw new Error('Unparseable JSON response');
+    }
   } catch (err) {
     console.warn('JSON parse failed on AI text:', err, rawText.slice(0, 200));
     return fallback;
@@ -148,23 +226,32 @@ async function callClaudeAPI(params: {
   return textBlock ? textBlock.text : '';
 }
 
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({
+    ok: true,
+    hasGeminiKey: Boolean(getGeminiClient()),
+  });
+});
+
 // Extract text and topic summary from uploaded PDF or Image
 app.post('/api/extract-content', async (req: Request, res: Response) => {
+  const { fileData, mimeType, fileName } = req.body || {};
+
+  if (!fileData) {
+    return res.status(400).json({ error: 'No file data provided' });
+  }
+
+  const gemini = getGeminiClient();
+  if (!gemini) {
+    return res.status(500).json({
+      error: 'AI API Key is not configured. Please check your GEMINI_API_KEY in Settings > Secrets.',
+    });
+  }
+
+  const keepAlive = startJsonKeepAlive(res);
+
   try {
-    const { fileData, mimeType, fileName } = req.body;
-
-    if (!fileData) {
-      return res.status(400).json({ error: 'No file data provided' });
-    }
-
     const cleanBase64 = fileData.replace(/^data:[^;]+;base64,/, '');
-    const gemini = getGeminiClient();
-
-    if (!gemini) {
-      return res.status(500).json({
-        error: 'AI API Key is not configured. Please check your environment variables.',
-      });
-    }
 
     const promptText = `Analyze this ${fileName || 'study document'}.
 1. Extract ALL key study text, core facts, definitions, formulas, and arguments clearly.
@@ -178,7 +265,6 @@ Format your response as strict JSON:
   "topics": ["Topic 1", "Topic 2", "Topic 3"]
 }`;
 
-    // Document or image part
     const inputParts: any[] = [];
     if (mimeType === 'application/pdf') {
       inputParts.push({
@@ -199,16 +285,18 @@ Format your response as strict JSON:
       text: promptText,
     });
 
-    const response = await gemini.interactions.create({
-      model: 'gemini-3.5-flash-lite',
-      input: inputParts,
-      generation_config: { thinking_level: 'minimal' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-      },
-    });
+    const response = await withRetry(() =>
+      gemini.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        input: inputParts,
+        generation_config: { thinking_level: 'minimal' },
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+        },
+      })
+    );
 
     const outputText = response.output_text || '{}';
     const parsed = safeParseJson(outputText, {
@@ -217,42 +305,44 @@ Format your response as strict JSON:
       topics: ['General Concepts'],
     });
 
-    return res.json(parsed);
+    return keepAlive.sendJson(parsed);
   } catch (error: any) {
     console.error('Error extracting content:', error);
-    return res.status(500).json({
+    return keepAlive.sendJson({
       error: error.message || 'Failed to extract content from file',
     });
   }
 });
 
-// MCQ Generator with 2-Pass Review & Chunking
+// Fast, high-accuracy MCQ Generator with resilient chunking and keep-alive
 app.post('/api/generate-mcqs', async (req: Request, res: Response) => {
+  const {
+    materialText,
+    numQuestions = 10,
+    level = 'Easy',
+    examType = 'General Academic',
+    topicFocus = '',
+    fileData,
+    mimeType,
+    customApiKey,
+  } = req.body || {};
+
+  if (!materialText && !fileData) {
+    return res.status(400).json({ error: 'Please provide study material text or upload a file.' });
+  }
+
+  const anthropicKey = customApiKey || process.env.ANTHROPIC_API_KEY;
+  const gemini = getGeminiClient();
+
+  if (!anthropicKey && !gemini) {
+    return res.status(500).json({
+      error: 'No AI provider configured. Ensure GEMINI_API_KEY is available in Settings > Secrets.',
+    });
+  }
+
+  const keepAlive = startJsonKeepAlive(res);
+
   try {
-    const {
-      materialText,
-      numQuestions = 10,
-      level = 'Easy',
-      examType = 'General Academic',
-      topicFocus = '',
-      fileData,
-      mimeType,
-      customApiKey,
-    } = req.body;
-
-    if (!materialText && !fileData) {
-      return res.status(400).json({ error: 'Please provide study material text or upload a file.' });
-    }
-
-    const anthropicKey = customApiKey || process.env.ANTHROPIC_API_KEY;
-    const gemini = getGeminiClient();
-
-    if (!anthropicKey && !gemini) {
-      return res.status(500).json({
-        error: 'No AI provider configured. Ensure GEMINI_API_KEY is available.',
-      });
-    }
-
     const levelGuidanceMap: Record<string, string> = {
       Easy: 'Direct recall of definitions, core facts, and foundational ideas.',
       'Level 1': 'Direct recall of definitions, core facts, and foundational ideas.',
@@ -267,46 +357,51 @@ app.post('/api/generate-mcqs', async (req: Request, res: Response) => {
     const levelGuidance = levelGuidanceMap[level] || levelGuidanceMap.Difficult;
     const hasRichText = Boolean(materialText && materialText.trim().length >= 40);
 
-    // Chunking: split into parallel batches of up to 5 questions each for fast, reliable JSON generation
+    // Smart batching: up to 10 questions per single fast call (max 2 batches for 15-20 Qs)
     const totalToGenerate = Math.min(Math.max(Number(numQuestions) || 5, 5), 20);
-    const chunkSizes: number[] = [];
-    let remaining = totalToGenerate;
-    while (remaining > 0) {
-      const chunk = Math.min(remaining, 5);
-      chunkSizes.push(chunk);
-      remaining -= chunk;
-    }
+    const chunkSizes: number[] =
+      totalToGenerate <= 10
+        ? [totalToGenerate]
+        : [Math.ceil(totalToGenerate / 2), Math.floor(totalToGenerate / 2)];
 
     const generateChunk = async (chunkSize: number, chunkIndex: number): Promise<any[]> => {
-      // --- PASS 1: MCQ Generation ---
-      const pass1Prompt = `You are a senior exam paper setter with 15+ years of experience writing questions for competitive and academic exams. Using ONLY the study material provided, generate ${chunkSize} MCQs at "${level}" difficulty (${levelGuidance}) in the style of "${examType}".${
+      const prompt = `You are a senior exam paper setter and strict academic reviewer. Using ONLY the study material provided, write AND self-verify ${chunkSize} exam-grade MCQs at "${level}" difficulty (${levelGuidance}) in the style of "${examType}".${
         topicFocus ? ` Focus specifically on: ${topicFocus}.` : ''
-      }${chunkSizes.length > 1 ? ` (Batch ${chunkIndex + 1} of ${chunkSizes.length} — cover distinct concepts from other batches.)` : ''}
+      }${
+        chunkSizes.length > 1
+          ? ` (Part ${chunkIndex + 1} of ${chunkSizes.length}: ${
+              chunkIndex === 0
+                ? 'focus on the first half / core concepts'
+                : 'focus on distinct remaining concepts, applications, and edge cases'
+            }.)`
+          : ''
+      }
 
-QUALITY RULES:
+STRICT QUALITY & SELF-VERIFICATION RULES:
 - Match "${level}" difficulty strictly: ${levelGuidance}
-- Prioritize understanding, application, analysis, and exceptions over copying sentences verbatim.
-- Cover distinct concepts evenly; never invent facts outside the material.
-- Mix question types appropriately: conceptual, scenario/application, statement-based ("I and II only"), assertion-reason, NOT/EXCEPT, numerical/formula-based.
-- 4 options (A-D), exactly 1 correct. Plausible distractors of similar length/style; no "All/None of the above". Randomize correct answer position.
+- Ensure every fact, answer key, and explanation is 100% accurate against the study material with zero ambiguity.
+- Cover distinct concepts evenly; mix conceptual, scenario/application, statement-based, and exception questions as appropriate.
+- 4 options (A-D), EXACTLY 1 unambiguously correct answer. Plausible distractors of similar length/style; never use "All/None of the above". Randomize correct answer letter across A/B/C/D.
 - Keep "explanation" crisp (1-2 sentences), each "why_others_wrong" entry to 1 short sentence, and "exam_tip" to 1 line.
 
-Return ONLY a valid JSON array matching this exact structure:
+Return ONLY a valid JSON array matching this exact schema:
 [{"question":"","type":"conceptual","level":"${level === 'Mixed' ? 'Difficult' : level}","options":{"A":"","B":"","C":"","D":""},"correct":"A","explanation":"","why_others_wrong":{"A":"","B":"","C":"","D":""},"exam_tip":"","topic":""}]
 
 STUDY MATERIAL:
-${hasRichText ? materialText.slice(0, 20000) : 'See attached document/image'}`;
+${hasRichText ? materialText.slice(0, 22000) : 'See attached document/image'}`;
 
-      const runPass1 = async (): Promise<any[]> => {
-        let pass1ResultText = '';
+      const runGeneration = async (): Promise<any[]> => {
+        let resultText = '';
 
         if (anthropicKey) {
-          pass1ResultText = await callClaudeAPI({
-            userPrompt: pass1Prompt,
-            apiKey: anthropicKey,
-            fileBase64: hasRichText ? undefined : fileData,
-            mimeType,
-          });
+          resultText = await withRetry(() =>
+            callClaudeAPI({
+              userPrompt: prompt,
+              apiKey: anthropicKey,
+              fileBase64: hasRichText ? undefined : fileData,
+              mimeType,
+            })
+          );
         } else if (gemini) {
           const inputItems: any[] = [];
           if (!hasRichText && fileData && mimeType) {
@@ -317,87 +412,51 @@ ${hasRichText ? materialText.slice(0, 20000) : 'See attached document/image'}`;
               inputItems.push({ type: 'image', mime_type: mimeType, data: cleanBase64 });
             }
           }
-          inputItems.push({ type: 'text', text: pass1Prompt });
+          inputItems.push({ type: 'text', text: prompt });
 
-          const interaction = await gemini.interactions.create({
-            model: 'gemini-3.5-flash-lite',
-            input: inputItems,
-            generation_config: { thinking_level: 'minimal' },
-            store: false,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-            },
-          });
-          pass1ResultText = interaction.output_text || '[]';
+          const interaction = await withRetry(() =>
+            gemini.interactions.create({
+              model: 'gemini-3.5-flash-lite',
+              input: inputItems,
+              generation_config: { thinking_level: 'minimal' },
+              store: false,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+              },
+            })
+          );
+          resultText = interaction.output_text || '[]';
         }
 
-        return extractArray(safeParseJson<any>(pass1ResultText, []), ['mcqs', 'questions']);
+        return extractArray(safeParseJson<any>(resultText, []), ['mcqs', 'questions']);
       };
 
-      let pass1MCQs = await runPass1();
-      if (pass1MCQs.length === 0) {
-        // Safe retry once on malformed JSON
-        pass1MCQs = await runPass1();
+      let items = await runGeneration();
+      if (items.length === 0) {
+        items = await runGeneration();
       }
-      if (pass1MCQs.length === 0) return [];
-
-      // --- PASS 2: Fast Surgical Exam Review ---
-      const pass2Prompt = `You are a strict exam reviewer auditing ${pass1MCQs.length} MCQs against the study material for ${level}.
-Check each question (index 0 to ${pass1MCQs.length - 1}) for: factual accuracy, ambiguity, weak distractors, difficulty match for ${level}, and ensuring exactly one correct answer.
-Return ONLY JSON: {"corrections": [...]} containing ONLY items that needed fixing or replacement (if all pass, return {"corrections": []}). Each correction item must have "index" (0-based integer) plus the fixed question object fields.
-
-MCQs:
-${JSON.stringify(pass1MCQs)}
-
-MATERIAL:
-${materialText ? materialText.slice(0, 15000) : 'See attached document/image'}`;
-
-      try {
-        let pass2ResultText = '';
-        if (anthropicKey) {
-          pass2ResultText = await callClaudeAPI({
-            userPrompt: pass2Prompt,
-            apiKey: anthropicKey,
-          });
-        } else if (gemini) {
-          const reviewInteraction = await gemini.interactions.create({
-            model: 'gemini-3.5-flash-lite',
-            input: pass2Prompt,
-            generation_config: { thinking_level: 'minimal' },
-            store: false,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-            },
-          });
-          pass2ResultText = reviewInteraction.output_text || '{"corrections":[]}';
-        }
-
-        const parsedReview = safeParseJson<any>(pass2ResultText, { corrections: [] });
-        const merged = [...pass1MCQs];
-        if (Array.isArray(parsedReview?.corrections)) {
-          for (const fix of parsedReview.corrections) {
-            if (typeof fix.index === 'number' && fix.index >= 0 && fix.index < merged.length) {
-              const { index: _idx, ...rest } = fix;
-              merged[fix.index] = { ...merged[fix.index], ...rest };
-            }
-          }
-        }
-        return merged;
-      } catch (reviewErr) {
-        console.warn('Second pass review skipped on error, retaining pass 1 output', reviewErr);
-        return pass1MCQs;
-      }
+      return items;
     };
 
-    // Run all chunks in parallel for maximum speed
-    const chunkResults = await Promise.all(
+    const settled = await Promise.allSettled(
       chunkSizes.map((size, idx) => generateChunk(size, idx))
     );
-    const allGeneratedMCQs = chunkResults.flat();
 
-    // Assign IDs and standardize fields
+    const allGeneratedMCQs: any[] = [];
+    let firstChunkError: any = null;
+    for (const result of settled) {
+      if (result.status === 'fulfilled') {
+        allGeneratedMCQs.push(...result.value);
+      } else if (!firstChunkError) {
+        firstChunkError = result.reason;
+      }
+    }
+
+    if (allGeneratedMCQs.length === 0 && firstChunkError) {
+      throw firstChunkError;
+    }
+
     const formatted = allGeneratedMCQs.map((item, idx) => ({
       id: 'mcq_' + Date.now().toString(36) + '_' + idx,
       materialId: req.body.materialId || 'temp_material',
@@ -423,39 +482,43 @@ ${materialText ? materialText.slice(0, 15000) : 'See attached document/image'}`;
       createdAt: new Date().toISOString(),
     }));
 
-    return res.json({ mcqs: formatted });
+    return keepAlive.sendJson({ mcqs: formatted });
   } catch (error: any) {
     console.error('Error generating MCQs:', error);
-    return res.status(500).json({ error: error.message || 'MCQ generation failed' });
+    return keepAlive.sendJson({
+      error: error.message || 'MCQ generation failed',
+    });
   }
 });
 
 // Flashcard Generator
 app.post('/api/generate-flashcards', async (req: Request, res: Response) => {
+  const {
+    materialText,
+    count = 10,
+    topicFocus = '',
+    materialTitle = '',
+    customApiKey,
+    fileData,
+    mimeType,
+  } = req.body || {};
+
+  if (!materialText && !fileData) {
+    return res.status(400).json({ error: 'Please provide study material text or upload a file.' });
+  }
+
+  const anthropicKey = customApiKey || process.env.ANTHROPIC_API_KEY;
+  const gemini = getGeminiClient();
+
+  if (!anthropicKey && !gemini) {
+    return res.status(500).json({
+      error: 'No AI provider configured. Ensure GEMINI_API_KEY is available in Settings > Secrets.',
+    });
+  }
+
+  const keepAlive = startJsonKeepAlive(res);
+
   try {
-    const {
-      materialText,
-      count = 10,
-      topicFocus = '',
-      materialTitle = '',
-      customApiKey,
-      fileData,
-      mimeType,
-    } = req.body;
-
-    if (!materialText && !fileData) {
-      return res.status(400).json({ error: 'Please provide study material text or upload a file.' });
-    }
-
-    const anthropicKey = customApiKey || process.env.ANTHROPIC_API_KEY;
-    const gemini = getGeminiClient();
-
-    if (!anthropicKey && !gemini) {
-      return res.status(500).json({
-        error: 'No AI provider configured. Ensure GEMINI_API_KEY is available.',
-      });
-    }
-
     const cardCount = Math.min(Math.max(Number(count) || 8, 4), 25);
     const hasRichText = Boolean(materialText && materialText.trim().length >= 40);
 
@@ -488,12 +551,14 @@ ${hasRichText ? materialText.slice(0, 30000) : 'See attached file'}`;
     let resultText = '';
 
     if (anthropicKey) {
-      resultText = await callClaudeAPI({
-        userPrompt: flashcardPrompt,
-        apiKey: anthropicKey,
-        fileBase64: hasRichText ? undefined : fileData,
-        mimeType,
-      });
+      resultText = await withRetry(() =>
+        callClaudeAPI({
+          userPrompt: flashcardPrompt,
+          apiKey: anthropicKey,
+          fileBase64: hasRichText ? undefined : fileData,
+          mimeType,
+        })
+      );
     } else if (gemini) {
       const inputItems: any[] = [];
       if (!hasRichText && fileData && mimeType) {
@@ -506,16 +571,18 @@ ${hasRichText ? materialText.slice(0, 30000) : 'See attached file'}`;
       }
       inputItems.push({ type: 'text', text: flashcardPrompt });
 
-      const response = await gemini.interactions.create({
-        model: 'gemini-3.5-flash-lite',
-        input: inputItems,
-        generation_config: { thinking_level: 'minimal' },
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-        },
-      });
+      const response = await withRetry(() =>
+        gemini.interactions.create({
+          model: 'gemini-3.5-flash-lite',
+          input: inputItems,
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+          },
+        })
+      );
       resultText = response.output_text || '[]';
     }
 
@@ -536,10 +603,12 @@ ${hasRichText ? materialText.slice(0, 30000) : 'See attached file'}`;
       createdAt: new Date().toISOString(),
     }));
 
-    return res.json({ flashcards: formattedCards });
+    return keepAlive.sendJson({ flashcards: formattedCards });
   } catch (error: any) {
     console.error('Error generating flashcards:', error);
-    return res.status(500).json({ error: error.message || 'Flashcard generation failed' });
+    return keepAlive.sendJson({
+      error: error.message || 'Flashcard generation failed',
+    });
   }
 });
 
@@ -559,11 +628,10 @@ app.post('/api/chat-tutor', async (req: Request, res: Response) => {
 
     if (!anthropicKey && !gemini) {
       return res.status(500).json({
-        error: 'No AI provider configured. Ensure GEMINI_API_KEY is available.',
+        error: 'No AI provider configured. Ensure GEMINI_API_KEY is available in Settings > Secrets.',
       });
     }
 
-    // Strict system prompt as specified in prompt section 6
     const baseSystemPrompt = `You are a patient, friendly exam tutor. Answer using only the student's study material provided below. Explain step by step in simple language, use examples and memory tricks, and point out common exam traps. If the question is not covered by the material, say so, then give a brief general answer clearly marked as outside the material. When the student seems confused, ask one short follow-up question to check understanding. Keep answers concise unless asked for detail.`;
 
     const materialSection = materialText
@@ -572,14 +640,12 @@ app.post('/api/chat-tutor', async (req: Request, res: Response) => {
 
     const fullSystemPrompt = baseSystemPrompt + materialSection;
 
-    // Set headers for unbuffered Server-Sent Events (SSE) streaming
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
-    // Build conversation context: last 10 messages
     const recentMessages = messages.slice(-10);
 
     let promptUserContent = '';
@@ -597,7 +663,6 @@ app.post('/api/chat-tutor', async (req: Request, res: Response) => {
     }
 
     if (anthropicKey) {
-      // Stream with Claude
       const response = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         headers: {
@@ -647,7 +712,6 @@ app.post('/api/chat-tutor', async (req: Request, res: Response) => {
         }
       }
     } else if (gemini) {
-      // Stream with Gemini Interactions API with minimal thinking for instant first token
       const stream = await gemini.interactions.create({
         model: 'gemini-3.5-flash-lite',
         input: promptUserContent,
@@ -677,6 +741,11 @@ app.post('/api/chat-tutor', async (req: Request, res: Response) => {
   }
 });
 
+// Return clear JSON 404 for unknown API routes instead of HTML index fallback
+app.all('/api/*', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API endpoint not found' });
+});
+
 // In development, hook Vite middleware; in production serve static dist
 async function startServer() {
   const isProduction = process.env.NODE_ENV === 'production';
@@ -690,14 +759,16 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (req: Request, res: Response) => {
+    app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
     });
   }
 
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`StudyNest server running on port ${PORT}`);
   });
+  server.requestTimeout = 180000;
+  server.headersTimeout = 65000;
 }
 
 startServer();

@@ -186,6 +186,28 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
     },
   ];
 
+  const compressImageDataUrl = (dataUrl: string, maxDim = 1600, quality = 0.84): Promise<string> =>
+    new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const width = Math.round(img.width * scale);
+        const height = Math.round(img.height * scale);
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
+
   const handleFileSelect = (selectedFile: File) => {
     if (!selectedFile) return;
 
@@ -204,12 +226,15 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
     setErrorMsg('');
 
     const reader = new FileReader();
-    reader.onload = (e) => {
+    reader.onload = async (e) => {
       const result = e.target?.result as string;
-      setFileBase64(result);
       if (selectedFile.type.startsWith('image/')) {
-        setFilePreview(result);
+        const optimized =
+          selectedFile.size > 500 * 1024 ? await compressImageDataUrl(result) : result;
+        setFileBase64(optimized);
+        setFilePreview(optimized);
       } else {
+        setFileBase64(result);
         setFilePreview(null);
       }
     };
@@ -310,35 +335,35 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
       const fallbackFileData = hasRichText ? undefined : fileBase64 || undefined;
       const fallbackMimeType = hasRichText ? undefined : file?.type || 'image/jpeg';
 
-      const mcqPromise = wantMCQs
-        ? ApiService.generateMCQs({
-            materialText: hasRichText ? extractedContent : '',
-            materialId,
-            numQuestions,
-            level,
-            examType: examStyle,
-            topicFocus,
-            fileData: fallbackFileData,
-            mimeType: fallbackMimeType,
-          })
-        : Promise.resolve([] as MCQ[]);
+      let generatedMCQs: MCQ[] = [];
+      let generatedFlashcards: Flashcard[] = [];
 
-      const flashcardPromise = wantFlashcards
-        ? ApiService.generateFlashcards({
-            materialText: hasRichText ? extractedContent : '',
-            materialId,
-            materialTitle: newMaterial.title,
-            count: numFlashcards,
-            topicFocus,
-            fileData: fallbackFileData,
-            mimeType: fallbackMimeType,
-          })
-        : Promise.resolve([] as Flashcard[]);
+      if (wantMCQs) {
+        setProgressMsg(`Generating ${numQuestions} ${level} MCQs...`);
+        generatedMCQs = await ApiService.generateMCQs({
+          materialText: hasRichText ? extractedContent : '',
+          materialId,
+          numQuestions,
+          level,
+          examType: examStyle,
+          topicFocus,
+          fileData: fallbackFileData,
+          mimeType: fallbackMimeType,
+        });
+      }
 
-      const [generatedMCQs, generatedFlashcards] = await Promise.all([
-        mcqPromise,
-        flashcardPromise,
-      ]);
+      if (wantFlashcards) {
+        setProgressMsg(`Generating ${numFlashcards} active-recall flashcards...`);
+        generatedFlashcards = await ApiService.generateFlashcards({
+          materialText: hasRichText ? extractedContent : '',
+          materialId,
+          materialTitle: newMaterial.title,
+          count: numFlashcards,
+          topicFocus,
+          fileData: fallbackFileData,
+          mimeType: fallbackMimeType,
+        });
+      }
 
       if (wantMCQs && (!generatedMCQs || generatedMCQs.length === 0)) {
         throw new Error(

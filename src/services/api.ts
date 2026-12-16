@@ -1,5 +1,29 @@
 import { MCQ, Flashcard, TutorMessage } from '../types';
 
+async function parseJsonResponse(res: Response, fallbackMessage: string): Promise<any> {
+  const rawText = await res.text();
+  let data: any = null;
+  try {
+    data = rawText.trim() ? JSON.parse(rawText) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!res.ok) {
+    throw new Error(data?.error || `${fallbackMessage} (HTTP ${res.status})`);
+  }
+
+  if (data?.error) {
+    throw new Error(data.error);
+  }
+
+  if (!data) {
+    throw new Error(`${fallbackMessage}: empty server response`);
+  }
+
+  return data;
+}
+
 export const ApiService = {
   // Extract text and summary from uploaded PDF or image
   async extractContent(params: {
@@ -13,15 +37,10 @@ export const ApiService = {
       body: JSON.stringify(params),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'Extraction failed' }));
-      throw new Error(err.error || `Error ${res.status}: Extraction failed`);
-    }
-
-    return res.json();
+    return parseJsonResponse(res, 'Extraction failed');
   },
 
-  // Generate MCQs with chunking and 2-pass review
+  // Generate MCQs with resilient batching
   async generateMCQs(params: {
     materialText?: string;
     materialId?: string;
@@ -39,12 +58,7 @@ export const ApiService = {
       body: JSON.stringify(params),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'MCQ generation failed' }));
-      throw new Error(err.error || `Error ${res.status}: MCQ generation failed`);
-    }
-
-    const data = await res.json();
+    const data = await parseJsonResponse(res, 'MCQ generation failed');
     return data.mcqs || [];
   },
 
@@ -65,12 +79,7 @@ export const ApiService = {
       body: JSON.stringify(params),
     });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: 'Flashcard generation failed' }));
-      throw new Error(err.error || `Error ${res.status}: Flashcard generation failed`);
-    }
-
-    const data = await res.json();
+    const data = await parseJsonResponse(res, 'Flashcard generation failed');
     return data.flashcards || [];
   },
 
