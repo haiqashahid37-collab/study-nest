@@ -122,12 +122,18 @@ app.post('/api/generate-flashcards', async (req: Request, res: Response) => {
 
 app.post('/api/chat-tutor', async (req: Request, res: Response) => {
   try {
-    const anthropicKey = req.body?.customApiKey || process.env.ANTHROPIC_API_KEY;
+    const rawAnthropicKey = req.body?.customApiKey || process.env.ANTHROPIC_API_KEY || '';
+    const anthropicKey =
+      rawAnthropicKey.trim() &&
+      !rawAnthropicKey.includes('MY_') &&
+      rawAnthropicKey.startsWith('sk-ant-')
+        ? rawAnthropicKey.trim()
+        : null;
     const gemini = getGeminiClient();
 
     if (!anthropicKey && !gemini) {
       return res.status(500).json({
-        error: 'No AI provider configured. Ensure GEMINI_API_KEY is available in Settings > Secrets.',
+        error: 'No valid AI provider configured. Ensure GEMINI_API_KEY is available in Settings > Secrets.',
       });
     }
 

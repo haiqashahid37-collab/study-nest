@@ -58,12 +58,18 @@ export default async function handler(req: Request): Promise<Response> {
     }
 
     if (path === '/chat-tutor') {
-      const anthropicKey = body?.customApiKey || process.env.ANTHROPIC_API_KEY;
+      const rawAnthropicKey = body?.customApiKey || process.env.ANTHROPIC_API_KEY || '';
+      const anthropicKey =
+        rawAnthropicKey.trim() &&
+        !rawAnthropicKey.includes('MY_') &&
+        rawAnthropicKey.startsWith('sk-ant-')
+          ? rawAnthropicKey.trim()
+          : null;
       const gemini = getGeminiClient();
 
       if (!anthropicKey && !gemini) {
         return jsonResponse(
-          { error: 'No AI provider configured. Ensure GEMINI_API_KEY is set in Netlify environment variables.' },
+          { error: 'No valid AI provider configured. Ensure GEMINI_API_KEY is set in Netlify environment variables.' },
           500
         );
       }

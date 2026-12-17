@@ -313,14 +313,20 @@ export async function processGenerateMCQs(body: any) {
     };
   }
 
-  const anthropicKey = customApiKey || process.env.ANTHROPIC_API_KEY;
+  const rawAnthropicKey = customApiKey || process.env.ANTHROPIC_API_KEY || '';
+  const anthropicKey =
+    rawAnthropicKey.trim() &&
+    !rawAnthropicKey.includes('MY_') &&
+    rawAnthropicKey.startsWith('sk-ant-')
+      ? rawAnthropicKey.trim()
+      : null;
   const gemini = getGeminiClient();
 
   if (!anthropicKey && !gemini) {
     return {
       status: 500,
       payload: {
-        error: 'No AI provider configured. Ensure GEMINI_API_KEY is available in your environment variables.',
+        error: 'No valid AI provider configured. Ensure GEMINI_API_KEY is available in Settings > Secrets.',
       },
     };
   }
@@ -469,14 +475,20 @@ export async function processGenerateFlashcards(body: any) {
     };
   }
 
-  const anthropicKey = customApiKey || process.env.ANTHROPIC_API_KEY;
+  const rawAnthropicKey = customApiKey || process.env.ANTHROPIC_API_KEY || '';
+  const anthropicKey =
+    rawAnthropicKey.trim() &&
+    !rawAnthropicKey.includes('MY_') &&
+    rawAnthropicKey.startsWith('sk-ant-')
+      ? rawAnthropicKey.trim()
+      : null;
   const gemini = getGeminiClient();
 
   if (!anthropicKey && !gemini) {
     return {
       status: 500,
       payload: {
-        error: 'No AI provider configured. Ensure GEMINI_API_KEY is available in your environment variables.',
+        error: 'No valid AI provider configured. Ensure GEMINI_API_KEY is available in Settings > Secrets.',
       },
     };
   }
