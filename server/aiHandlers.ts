@@ -44,7 +44,7 @@ export async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promi
   throw lastError;
 }
 
-// Call Gemini Interactions API with automatic fallback between valid free-tier models on 404/429
+// Call Gemini Interactions API with automatic fallback between valid free-tier models on 403/404/429
 export async function createInteractionWithFallback(
   gemini: GoogleGenAI,
   params: {
@@ -78,6 +78,17 @@ export async function createInteractionWithFallback(
       lastError = err;
       const status = err?.status || err?.code;
       const msg = String(err?.message || '');
+      const isForbidden =
+        status === 403 ||
+        status === 'PERMISSION_DENIED' ||
+        /403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(msg);
+
+      if (isForbidden) {
+        throw new Error(
+          'API key error (HTTP 403 Permission Denied): Please check your GEMINI_API_KEY in Settings > Secrets or ensure your billing/API key has permissions for Gemini.'
+        );
+      }
+
       const shouldTryFallback =
         status === 404 ||
         status === 429 ||
