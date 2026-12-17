@@ -9,6 +9,7 @@ import {
   Settings,
   Feather,
   BookmarkCheck,
+  Loader2,
 } from 'lucide-react';
 import { NavTab } from './Sidebar';
 import { UserProfile } from '../types';
@@ -18,6 +19,7 @@ interface MobileNavProps {
   onSelectTab: (tab: NavTab) => void;
   user: UserProfile | null;
   mistakeCount: number;
+  isGenerating?: boolean;
   onOpenSettings: () => void;
 }
 
@@ -26,6 +28,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({
   onSelectTab,
   user,
   mistakeCount,
+  isGenerating = false,
   onOpenSettings,
 }) => {
   const bottomTabs = [
@@ -84,7 +87,11 @@ export const MobileNav: React.FC<MobileNavProps> = ({
               }`}
             >
               <div className="relative">
-                <Icon className={`w-5 h-5 ${isActive ? 'scale-110' : ''} transition-transform`} />
+                {item.id === 'upload' && isGenerating ? (
+                  <Loader2 className="w-5 h-5 text-[#D97706] animate-spin" />
+                ) : (
+                  <Icon className={`w-5 h-5 ${isActive ? 'scale-110' : ''} transition-transform`} />
+                )}
                 {item.badge !== undefined && (
                   <span className="absolute -top-1.5 -right-2 w-4 h-4 bg-[#C86D51] text-white text-[10px] font-bold rounded-full flex items-center justify-center">
                     {item.badge}

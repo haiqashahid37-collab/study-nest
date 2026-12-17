@@ -8,40 +8,86 @@ import {
   Layers,
   Settings2,
   Flame,
-  RefreshCw,
   BookOpen,
   GraduationCap,
   Award,
   Check,
   X,
+  Plus,
+  Trash2,
 } from 'lucide-react';
-import { DifficultyLevel, ExamStyle, StudyMaterial, MCQ, Flashcard } from '../types';
-import { ApiService } from '../services/api';
-import { StorageService } from '../services/storage';
+import { DifficultyLevel, ExamStyle, StudyMaterial, MCQ } from '../types';
+import { ApiFileInput } from '../services/api';
 
 export type GenerationMode = 'mcqs' | 'flashcards' | 'both';
 
+export interface PhotoCaptureItem {
+  id: string;
+  name: string;
+  dataUrl: string;
+  size: number;
+}
+
+export interface GenerationRequest {
+  title: string;
+  fileName: string;
+  fileType: 'pdf' | 'image' | 'text';
+  fileSize: number;
+  previewUrl?: string;
+  pastedText: string;
+  files: ApiFileInput[];
+  generationMode: GenerationMode;
+  numQuestions: number;
+  numFlashcards: number;
+  level: DifficultyLevel;
+  examStyle: ExamStyle;
+  topicFocus: string;
+}
+
+export interface BackgroundGenerationJob {
+  id: string;
+  title: string;
+  mode: GenerationMode;
+  status: 'extracting' | 'generating' | 'completed' | 'error';
+  progressMsg: string;
+  progressPct: number;
+  errorMsg?: string;
+  material?: StudyMaterial;
+  mcqs?: MCQ[];
+}
+
 interface UploadViewProps {
   initialGenerationMode?: GenerationMode;
-  onMCQsGenerated: (mcqs: MCQ[], material: StudyMaterial) => void;
-  onFlashcardsGenerated: (material: StudyMaterial) => void;
-  onMaterialCreated: (material: StudyMaterial) => void;
+  activeJob: BackgroundGenerationJob | null;
+  onStartGeneration: (request: GenerationRequest) => void;
+  onOpenGeneratedQuiz: (mcqs: MCQ[], material: StudyMaterial) => void;
+  onOpenGeneratedFlashcards: (material: StudyMaterial) => void;
+  onDismissJob: () => void;
 }
+
+const MAX_PHOTOS = 5;
 
 export const UploadView: React.FC<UploadViewProps> = ({
   initialGenerationMode = 'both',
-  onMCQsGenerated,
-  onFlashcardsGenerated,
-  onMaterialCreated,
+  activeJob,
+  onStartGeneration,
+  onOpenGeneratedQuiz,
+  onOpenGeneratedFlashcards,
+  onDismissJob,
 }) => {
-  // Source state
+  // Single file upload state (PDF or single image)
   const [file, setFile] = useState<File | null>(null);
   const [filePreview, setFilePreview] = useState<string | null>(null);
   const [fileBase64, setFileBase64] = useState<string | null>(null);
+
+  // Multi-photo state (1 to 5 photos in Take Photo mode)
+  const [photoItems, setPhotoItems] = useState<PhotoCaptureItem[]>([]);
+
+  // Text input state
   const [pastedText, setPastedText] = useState<string>('');
   const [uploadMode, setUploadMode] = useState<'file' | 'photo' | 'text'>('file');
 
-  // Camera state for "Take Photo"
+  // Camera state
   const [isCameraActive, setIsCameraActive] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string>('');
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -56,15 +102,10 @@ export const UploadView: React.FC<UploadViewProps> = ({
   const [level, setLevel] = useState<DifficultyLevel>('Easy');
   const [examStyle, setExamStyle] = useState<ExamStyle>('General Academic');
   const [topicFocus, setTopicFocus] = useState<string>('');
+  const [validationError, setValidationError] = useState<string>('');
 
-  // Status & Progress
-  const [status, setStatus] = useState<
-    'idle' | 'extracting' | 'generating_pass1' | 'completed' | 'error'
-  >('idle');
-  const [progressMsg, setProgressMsg] = useState<string>('');
-  const [errorMsg, setErrorMsg] = useState<string>('');
+  const isJobRunning = activeJob?.status === 'extracting' || activeJob?.status === 'generating';
 
-  // Stop camera cleanly
   const stopCamera = () => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
@@ -88,12 +129,42 @@ export const UploadView: React.FC<UploadViewProps> = ({
     }
   }, [uploadMode]);
 
+  const compressImageDataUrl = (
+    dataUrl: string,
+    maxDim = 1400,
+    quality = 0.82
+  ): Promise<string> =>
+    new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+        const width = Math.round(img.width * scale);
+        const height = Math.round(img.height * scale);
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
+
   const startCamera = async () => {
+    if (photoItems.length >= MAX_PHOTOS) {
+      setCameraError(`Maximum ${MAX_PHOTOS} photos reached. Remove a photo to capture another.`);
+      return;
+    }
     setCameraError('');
-    setErrorMsg('');
+    setValidationError('');
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setCameraError('Live camera is unavailable here. Use "Take / Choose Photo" below.');
+      setCameraError('Live camera is unavailable here. Use "Add Photos (up to 5)" below.');
       return;
     }
 
@@ -112,7 +183,7 @@ export const UploadView: React.FC<UploadViewProps> = ({
     } catch (err: any) {
       console.warn('Camera permission or device error:', err);
       setCameraError(
-        'Camera access was blocked or unavailable. You can still use "Take / Choose Photo" below.'
+        'Camera access was blocked or unavailable. You can still use "Add Photos (up to 5)" below.'
       );
       setIsCameraActive(false);
     }
@@ -121,33 +192,86 @@ export const UploadView: React.FC<UploadViewProps> = ({
   const capturePhotoFromVideo = () => {
     const video = videoRef.current;
     if (!video || !video.videoWidth || !video.videoHeight) return;
+    if (photoItems.length >= MAX_PHOTOS) {
+      stopCamera();
+      return;
+    }
 
     const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
+    const scale = Math.min(1, 1400 / Math.max(video.videoWidth, video.videoHeight));
+    canvas.width = Math.round(video.videoWidth * scale);
+    canvas.height = Math.round(video.videoHeight * scale);
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
-    const byteString = atob(dataUrl.split(',')[1]);
-    const ab = new ArrayBuffer(byteString.length);
-    const ia = new Uint8Array(ab);
-    for (let i = 0; i < byteString.length; i++) {
-      ia[i] = byteString.charCodeAt(i);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
+    const nextIndex = photoItems.length + 1;
+
+    const newItem: PhotoCaptureItem = {
+      id: 'photo_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
+      name: `Page ${nextIndex}.jpg`,
+      dataUrl,
+      size: Math.round((dataUrl.length * 3) / 4),
+    };
+
+    const nextCount = photoItems.length + 1;
+    setPhotoItems((prev) => [...prev.slice(0, MAX_PHOTOS - 1), newItem]);
+    setValidationError('');
+
+    if (nextCount >= MAX_PHOTOS) {
+      stopCamera();
     }
-    const blob = new Blob([ab], { type: 'image/jpeg' });
-    const capturedFile = new File(
-      [blob],
-      `study_photo_${new Date().toISOString().slice(11, 19).replace(/:/g, '-')}.jpg`,
-      { type: 'image/jpeg' }
+  };
+
+  const handleMultiPhotoFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+
+    const availableSlots = MAX_PHOTOS - photoItems.length;
+    if (availableSlots <= 0) {
+      setValidationError(`You can attach up to ${MAX_PHOTOS} photos at a time.`);
+      return;
+    }
+
+    const selected = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
+    if (selected.length === 0) {
+      setValidationError('Please select JPG, PNG, or WebP image files.');
+      return;
+    }
+
+    const filesToProcess = selected.slice(0, availableSlots);
+    if (selected.length > availableSlots) {
+      setValidationError(`Only the first ${availableSlots} photo(s) were added (max ${MAX_PHOTOS} total).`);
+    } else {
+      setValidationError('');
+    }
+
+    const processed: PhotoCaptureItem[] = await Promise.all(
+      filesToProcess.map(
+        (f, idx) =>
+          new Promise<PhotoCaptureItem>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = async (ev) => {
+              const raw = ev.target?.result as string;
+              const compressed = await compressImageDataUrl(raw, 1400, 0.82);
+              resolve({
+                id: 'photo_' + Date.now().toString(36) + '_' + idx + '_' + Math.random().toString(36).slice(2, 5),
+                name: f.name || `Page ${photoItems.length + idx + 1}.jpg`,
+                dataUrl: compressed,
+                size: Math.round((compressed.length * 3) / 4),
+              });
+            };
+            reader.readAsDataURL(f);
+          })
+      )
     );
 
-    setFile(capturedFile);
-    setFilePreview(dataUrl);
-    setFileBase64(dataUrl);
-    setErrorMsg('');
-    stopCamera();
+    setPhotoItems((prev) => [...prev, ...processed].slice(0, MAX_PHOTOS));
+  };
+
+  const removePhotoItem = (id: string) => {
+    setPhotoItems((prev) => prev.filter((item) => item.id !== id));
+    setCameraError('');
   };
 
   // Sample material presets for instant 1-click test
@@ -186,51 +310,29 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
     },
   ];
 
-  const compressImageDataUrl = (dataUrl: string, maxDim = 1600, quality = 0.84): Promise<string> =>
-    new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-        const width = Math.round(img.width * scale);
-        const height = Math.round(img.height * scale);
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(dataUrl);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', quality));
-      };
-      img.onerror = () => resolve(dataUrl);
-      img.src = dataUrl;
-    });
-
   const handleFileSelect = (selectedFile: File) => {
     if (!selectedFile) return;
 
     const validTypes = ['application/pdf', 'image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
     if (!validTypes.includes(selectedFile.type)) {
-      setErrorMsg('Please upload a PDF document or JPG/PNG image.');
+      setValidationError('Please upload a PDF document or JPG/PNG image.');
       return;
     }
 
     if (selectedFile.size > 25 * 1024 * 1024) {
-      setErrorMsg('File size exceeds 25MB limit. Please upload a smaller document.');
+      setValidationError('File size exceeds 25MB limit. Please upload a smaller document.');
       return;
     }
 
     setFile(selectedFile);
-    setErrorMsg('');
+    setValidationError('');
 
     const reader = new FileReader();
     reader.onload = async (e) => {
       const result = e.target?.result as string;
       if (selectedFile.type.startsWith('image/')) {
         const optimized =
-          selectedFile.size > 500 * 1024 ? await compressImageDataUrl(result) : result;
+          selectedFile.size > 450 * 1024 ? await compressImageDataUrl(result, 1400, 0.82) : result;
         setFileBase64(optimized);
         setFilePreview(optimized);
       } else {
@@ -248,162 +350,90 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
     }
   };
 
-  const handleStartGeneration = async () => {
-    setErrorMsg('');
+  const handleSubmit = () => {
+    setValidationError('');
+    if (isJobRunning) return;
 
     const studyText = pastedText.trim();
-    const fileName =
-      file?.name || (uploadMode === 'photo' ? 'Captured Study Photo' : 'Custom Study Notes');
-    let fileType: 'pdf' | 'image' | 'text' = 'text';
 
-    if (uploadMode === 'file' || uploadMode === 'photo') {
+    if (uploadMode === 'file') {
       if (!file || !fileBase64) {
-        setErrorMsg(
-          uploadMode === 'photo'
-            ? 'Please capture or select a photo of your notes first.'
-            : 'Please select a file to upload or switch to Take Photo / Paste Text.'
-        );
+        setValidationError('Please select a file to upload or switch to Take Photo / Paste Text.');
         return;
       }
-      fileType = file.type === 'application/pdf' ? 'pdf' : 'image';
-    } else {
-      if (!studyText) {
-        setErrorMsg('Please enter or paste study text.');
-        return;
-      }
-    }
-
-    try {
-      let extractedContent = studyText;
-      let summaryText = 'Comprehensive study material ready for exam-quality quiz generation.';
-
-      if ((uploadMode === 'file' || uploadMode === 'photo') && fileBase64) {
-        setStatus('extracting');
-        setProgressMsg(
-          uploadMode === 'photo'
-            ? 'Reading your photo and extracting key study concepts...'
-            : 'Reading study material and extracting key facts...'
-        );
-
-        try {
-          const extracted = await ApiService.extractContent({
-            fileData: fileBase64,
-            mimeType: file?.type || 'image/jpeg',
-            fileName,
-          });
-
-          if (extracted.extractedText) {
-            extractedContent = extracted.extractedText;
-            summaryText = extracted.summary || summaryText;
-          }
-        } catch (e: any) {
-          console.warn('Extraction fallback to direct multimodal generation:', e);
-        }
-      }
-
-      const wantMCQs = generationMode === 'mcqs' || generationMode === 'both';
-      const wantFlashcards = generationMode === 'flashcards' || generationMode === 'both';
-
-      const materialId = 'mat_' + Date.now().toString(36);
-      const newMaterial: StudyMaterial = {
-        id: materialId,
-        userId: 'user_active',
-        title: fileName.replace(/\.[^/.]+$/, ''),
-        fileName,
-        fileType,
-        fileSize: file?.size || studyText.length,
+      stopCamera();
+      onStartGeneration({
+        title: file.name.replace(/\.[^/.]+$/, ''),
+        fileName: file.name,
+        fileType: file.type === 'application/pdf' ? 'pdf' : 'image',
+        fileSize: file.size,
         previewUrl: filePreview || undefined,
-        extractedText: extractedContent || studyText,
-        summary: summaryText,
-        createdAt: new Date().toISOString(),
-        unlockedLevel: 1,
-        levelScores: {},
-        mcqCount: wantMCQs ? numQuestions : 0,
-        flashcardCount: wantFlashcards ? numFlashcards : 0,
-      };
-
-      setStatus('generating_pass1');
-      setProgressMsg(
-        generationMode === 'both'
-          ? `Generating ${numQuestions} ${level} MCQs & ${numFlashcards} flashcards...`
-          : generationMode === 'flashcards'
-          ? `Generating ${numFlashcards} active-recall flashcards...`
-          : `Generating & auditing ${numQuestions} ${level} MCQs...`
-      );
-
-      const hasRichText = Boolean(extractedContent && extractedContent.trim().length >= 40);
-      const fallbackFileData = hasRichText ? undefined : fileBase64 || undefined;
-      const fallbackMimeType = hasRichText ? undefined : file?.type || 'image/jpeg';
-
-      let generatedMCQs: MCQ[] = [];
-      let generatedFlashcards: Flashcard[] = [];
-
-      if (wantMCQs) {
-        setProgressMsg(`Generating ${numQuestions} ${level} MCQs...`);
-        generatedMCQs = await ApiService.generateMCQs({
-          materialText: hasRichText ? extractedContent : '',
-          materialId,
-          numQuestions,
-          level,
-          examType: examStyle,
-          topicFocus,
-          fileData: fallbackFileData,
-          mimeType: fallbackMimeType,
-        });
-      }
-
-      if (wantFlashcards) {
-        setProgressMsg(`Generating ${numFlashcards} active-recall flashcards...`);
-        generatedFlashcards = await ApiService.generateFlashcards({
-          materialText: hasRichText ? extractedContent : '',
-          materialId,
-          materialTitle: newMaterial.title,
-          count: numFlashcards,
-          topicFocus,
-          fileData: fallbackFileData,
-          mimeType: fallbackMimeType,
-        });
-      }
-
-      if (wantMCQs && (!generatedMCQs || generatedMCQs.length === 0)) {
-        throw new Error(
-          'AI was unable to generate questions from this content. Please verify document clarity or contents.'
-        );
-      }
-
-      if (wantFlashcards && (!generatedFlashcards || generatedFlashcards.length === 0)) {
-        if (!wantMCQs) {
-          throw new Error(
-            'AI was unable to generate flashcards from this content. Please verify document contents.'
-          );
-        }
-      }
-
-      if (generatedMCQs.length > 0) {
-        StorageService.saveMCQs(generatedMCQs);
-      }
-      if (generatedFlashcards.length > 0) {
-        StorageService.saveFlashcards(generatedFlashcards);
-      }
-      newMaterial.mcqCount = generatedMCQs.length;
-      newMaterial.flashcardCount = generatedFlashcards.length;
-
-      StorageService.saveMaterial(newMaterial);
-      onMaterialCreated(newMaterial);
-
-      setStatus('completed');
-      setProgressMsg('Study pack ready!');
-
-      if (generationMode === 'flashcards') {
-        onFlashcardsGenerated(newMaterial);
-      } else {
-        onMCQsGenerated(generatedMCQs, newMaterial);
-      }
-    } catch (err: any) {
-      console.error('Generation process failed:', err);
-      setStatus('error');
-      setErrorMsg(err.message || 'Generation failed. Please try again or check your document.');
+        pastedText: '',
+        files: [{ fileData: fileBase64, mimeType: file.type || 'image/jpeg', fileName: file.name }],
+        generationMode,
+        numQuestions,
+        numFlashcards,
+        level,
+        examStyle,
+        topicFocus,
+      });
+      return;
     }
+
+    if (uploadMode === 'photo') {
+      if (photoItems.length === 0) {
+        setValidationError('Please capture or choose 1 to 5 photos of your study material first.');
+        return;
+      }
+      stopCamera();
+      const totalSize = photoItems.reduce((sum, p) => sum + p.size, 0);
+      const label =
+        photoItems.length === 1
+          ? 'Captured Study Photo'
+          : `Captured Notes (${photoItems.length} Pages)`;
+
+      onStartGeneration({
+        title: label,
+        fileName: `${photoItems.length} Photo${photoItems.length > 1 ? 's' : ''}`,
+        fileType: 'image',
+        fileSize: totalSize,
+        previewUrl: photoItems[0].dataUrl,
+        pastedText: '',
+        files: photoItems.map((p) => ({
+          fileData: p.dataUrl,
+          mimeType: 'image/jpeg',
+          fileName: p.name,
+        })),
+        generationMode,
+        numQuestions,
+        numFlashcards,
+        level,
+        examStyle,
+        topicFocus,
+      });
+      return;
+    }
+
+    // Text mode
+    if (!studyText) {
+      setValidationError('Please enter or paste study text.');
+      return;
+    }
+
+    onStartGeneration({
+      title: topicFocus.trim() || 'Custom Study Notes',
+      fileName: 'Custom Study Notes',
+      fileType: 'text',
+      fileSize: studyText.length,
+      pastedText: studyText,
+      files: [],
+      generationMode,
+      numQuestions,
+      numFlashcards,
+      level,
+      examStyle,
+      topicFocus,
+    });
   };
 
   const loadSamplePreset = (preset: (typeof samplePresets)[0]) => {
@@ -411,7 +441,7 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
     setPastedText(preset.text);
     setExamStyle(preset.exam);
     setLevel(preset.level);
-    setErrorMsg('');
+    setValidationError('');
   };
 
   const difficultyOptions: {
@@ -494,6 +524,9 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
     },
   ];
 
+  const displayedError =
+    validationError || (activeJob?.status === 'error' ? activeJob.errorMsg : '');
+
   return (
     <div className="max-w-4xl mx-auto space-y-6 pb-16">
       {/* Elite Gradient Editorial Header */}
@@ -509,7 +542,7 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
             Upload, Snap &amp; Generate Study Material
           </h1>
           <p className="text-sm text-[#7A6A5A] mt-1">
-            Turn PDFs, photos of your notes, or pasted text into exam-grade MCQs and active-recall flashcards.
+            Turn PDFs, up to 5 note photos, or pasted text into MCQs and flashcards—runs smoothly even if you switch tabs.
           </p>
         </div>
       </div>
@@ -572,7 +605,7 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
               }`}
             >
               <Camera className="w-3.5 h-3.5" />
-              Take Photo
+              Take Photos ({photoItems.length}/{MAX_PHOTOS})
             </button>
             <button
               type="button"
@@ -589,7 +622,7 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
           </div>
 
           <span className="text-[11px] font-medium px-2.5 py-1 rounded-lg bg-[#FAF6EF] text-[#7A6A5A] border border-[#E8DCC8]">
-            Max 25MB
+            {uploadMode === 'photo' ? `Up to ${MAX_PHOTOS} photos` : 'Max 25MB'}
           </span>
         </div>
 
@@ -657,23 +690,30 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
             )}
           </div>
         ) : uploadMode === 'photo' ? (
-          <div className="border-2 border-dashed border-[#4E7A58]/40 rounded-2xl p-6 bg-gradient-to-b from-[#EBF3ED]/30 to-white min-h-[240px] flex flex-col items-center justify-center space-y-4">
+          <div className="border-2 border-dashed border-[#4E7A58]/40 rounded-2xl p-6 bg-gradient-to-b from-[#EBF3ED]/30 to-white min-h-[250px] flex flex-col items-center justify-center space-y-4">
             <input
               ref={cameraCaptureInputRef}
               type="file"
               accept="image/*"
-              capture="environment"
+              multiple
               onChange={(e) => {
-                if (e.target.files && e.target.files[0]) {
+                if (e.target.files) {
                   stopCamera();
-                  handleFileSelect(e.target.files[0]);
+                  handleMultiPhotoFiles(e.target.files);
+                  e.target.value = '';
                 }
               }}
               className="hidden"
             />
 
             {isCameraActive ? (
-              <div className="w-full max-w-md space-y-3 flex flex-col items-center">
+              <div className="w-full max-w-lg space-y-3 flex flex-col items-center">
+                <div className="w-full flex items-center justify-between text-xs font-semibold text-[#4E7A58]">
+                  <span>Snap multiple pages (3–5 recommended)</span>
+                  <span>
+                    {photoItems.length} / {MAX_PHOTOS} captured
+                  </span>
+                </div>
                 <div className="relative w-full aspect-video rounded-2xl overflow-hidden bg-black border-2 border-[#4E7A58] shadow-sm">
                   <video
                     ref={videoRef}
@@ -683,67 +723,39 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
                     className="w-full h-full object-cover"
                   />
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center justify-center gap-3">
                   <button
                     type="button"
                     onClick={capturePhotoFromVideo}
-                    className="px-5 py-2.5 rounded-xl bg-[#4E7A58] hover:bg-[#3F6648] text-white text-xs font-semibold shadow-xs flex items-center gap-2 cursor-pointer"
+                    disabled={photoItems.length >= MAX_PHOTOS}
+                    className="px-5 py-2.5 rounded-xl bg-[#4E7A58] hover:bg-[#3F6648] disabled:opacity-50 text-white text-xs font-semibold shadow-xs flex items-center gap-2 cursor-pointer"
                   >
                     <Camera className="w-4 h-4" />
-                    Capture Photo
+                    {photoItems.length === 0
+                      ? 'Capture Photo 1'
+                      : `Capture Next (${photoItems.length}/${MAX_PHOTOS})`}
                   </button>
                   <button
                     type="button"
                     onClick={stopCamera}
-                    className="px-4 py-2.5 rounded-xl bg-white border border-[#E8DCC8] text-xs font-semibold text-[#7A6A5A] hover:text-[#3B2F2F] flex items-center gap-1.5 cursor-pointer"
+                    className="px-4 py-2.5 rounded-xl bg-white border border-[#E8DCC8] text-xs font-semibold text-[#3B2F2F] hover:bg-[#FAF6EF] flex items-center gap-1.5 cursor-pointer"
                   >
-                    <X className="w-3.5 h-3.5" />
-                    Close Camera
+                    <Check className="w-3.5 h-3.5 text-[#4E7A58]" />
+                    Done Capturing
                   </button>
                 </div>
               </div>
-            ) : file && filePreview ? (
-              <div className="flex flex-col items-center gap-3">
-                <img
-                  src={filePreview}
-                  alt="Captured note"
-                  className="max-h-56 rounded-2xl border-2 border-[#4E7A58]/50 shadow-sm object-contain"
-                />
-                <div className="text-center">
-                  <p className="text-sm font-semibold text-[#3B2F2F]">{file.name}</p>
-                  <p className="text-xs text-[#4E7A58] font-medium">
-                    Photo ready to send to StudyNest AI
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center justify-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={startCamera}
-                    className="px-4 py-2 rounded-xl bg-[#EBF3ED] text-[#4E7A58] hover:bg-[#4E7A58] hover:text-white text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Retake with Camera
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => cameraCaptureInputRef.current?.click()}
-                    className="px-4 py-2 rounded-xl bg-white border border-[#E8DCC8] text-xs font-semibold text-[#3B2F2F] hover:bg-[#FAF6EF] cursor-pointer"
-                  >
-                    Choose Another Photo
-                  </button>
-                </div>
-              </div>
-            ) : (
+            ) : photoItems.length === 0 ? (
               <div className="flex flex-col items-center text-center gap-3 max-w-md">
                 <div className="w-14 h-14 rounded-2xl bg-[#EBF3ED] border border-[#4E7A58]/30 text-[#4E7A58] flex items-center justify-center shadow-xs">
                   <Camera className="w-7 h-7" />
                 </div>
                 <div>
                   <p className="text-sm font-semibold text-[#3B2F2F]">
-                    Click a photo of your textbook, whiteboard, or handwritten notes
+                    Snap or upload 3–5 photos of your notebook or textbook pages
                   </p>
                   <p className="text-xs text-[#7A6A5A] mt-1">
-                    Open your camera directly here or launch your device&apos;s camera app.
+                    Capture multiple pages consecutively or select up to {MAX_PHOTOS} photos at once.
                   </p>
                 </div>
 
@@ -767,9 +779,90 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
                     onClick={() => cameraCaptureInputRef.current?.click()}
                     className="px-4 py-2.5 rounded-xl bg-white border border-[#E8DCC8] hover:border-[#4E7A58] text-xs font-semibold text-[#3B2F2F] transition-all cursor-pointer"
                   >
-                    Take / Choose Photo
+                    Choose 1–5 Photos
                   </button>
                 </div>
+              </div>
+            ) : null}
+
+            {/* Captured / Selected Photos Grid */}
+            {photoItems.length > 0 && (
+              <div className="w-full space-y-3 pt-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-[#4E7A58]">
+                    {photoItems.length} of {MAX_PHOTOS} photos ready for AI generation
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPhotoItems([]);
+                      setCameraError('');
+                    }}
+                    className="text-[#9E4C4C] hover:underline font-medium flex items-center gap-1 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Clear all
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                  {photoItems.map((item, idx) => (
+                    <div
+                      key={item.id}
+                      className="relative rounded-xl overflow-hidden border-2 border-[#4E7A58]/40 bg-white shadow-2xs group aspect-[3/4]"
+                    >
+                      <img
+                        src={item.dataUrl}
+                        alt={`Study page ${idx + 1}`}
+                        className="w-full h-full object-cover"
+                      />
+                      <span className="absolute bottom-1.5 left-1.5 px-2 py-0.5 rounded-md bg-[#3B2F2F]/80 text-white text-[10px] font-semibold">
+                        Page {idx + 1}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => removePhotoItem(item.id)}
+                        title="Remove photo"
+                        className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-[#3B2F2F]/80 hover:bg-[#9E4C4C] text-white flex items-center justify-center transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+
+                  {photoItems.length < MAX_PHOTOS && !isCameraActive && (
+                    <button
+                      type="button"
+                      onClick={() => cameraCaptureInputRef.current?.click()}
+                      className="rounded-xl border-2 border-dashed border-[#4E7A58]/40 hover:border-[#4E7A58] bg-white/70 hover:bg-[#EBF3ED]/40 flex flex-col items-center justify-center gap-1.5 p-3 text-center aspect-[3/4] transition-all cursor-pointer"
+                    >
+                      <Plus className="w-5 h-5 text-[#4E7A58]" />
+                      <span className="text-[11px] font-semibold text-[#4E7A58]">
+                        Add Photo
+                      </span>
+                    </button>
+                  )}
+                </div>
+
+                {!isCameraActive && photoItems.length < MAX_PHOTOS && (
+                  <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={startCamera}
+                      className="px-4 py-2 rounded-xl bg-[#4E7A58] hover:bg-[#3F6648] text-white text-xs font-semibold transition-all flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Camera className="w-3.5 h-3.5" />
+                      Capture Another ({photoItems.length}/{MAX_PHOTOS})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => cameraCaptureInputRef.current?.click()}
+                      className="px-4 py-2 rounded-xl bg-white border border-[#E8DCC8] hover:border-[#4E7A58] text-xs font-semibold text-[#3B2F2F] transition-all cursor-pointer"
+                    >
+                      Add from Gallery
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -845,7 +938,6 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
           {(generationMode === 'mcqs' || generationMode === 'both') && (
             <>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                {/* Number of Questions */}
                 <div>
                   <label className="block text-xs font-semibold text-[#3B2F2F] mb-2">
                     Number of MCQs
@@ -868,7 +960,6 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
                   </div>
                 </div>
 
-                {/* Exam Style: ONLY General Academic, School Boards, Exam */}
                 <div>
                   <label className="block text-xs font-semibold text-[#3B2F2F] mb-2">
                     Exam Style
@@ -907,7 +998,6 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
                 </div>
               </div>
 
-              {/* Difficulty Level System: Easy, Difficult, Hard, Scenario Based, Mixed */}
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <label className="text-xs font-semibold text-[#3B2F2F] flex items-center gap-1.5">
@@ -997,42 +1087,76 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
         </div>
 
         {/* Error notification */}
-        {errorMsg && (
-          <div className="p-3.5 rounded-xl bg-[#F9EEEE] border border-[#9E4C4C]/30 text-xs text-[#9E4C4C] flex items-center gap-2 font-medium">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{errorMsg}</span>
+        {displayedError && (
+          <div className="p-3.5 rounded-xl bg-[#F9EEEE] border border-[#9E4C4C]/30 text-xs text-[#9E4C4C] flex items-center justify-between gap-2 font-medium">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{displayedError}</span>
+            </div>
+            {activeJob?.status === 'error' && (
+              <button
+                type="button"
+                onClick={onDismissJob}
+                className="text-[11px] underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            )}
           </div>
         )}
 
-        {/* Progress Display */}
-        {status !== 'idle' && status !== 'error' && (
-          <div className="p-4 rounded-2xl bg-gradient-to-r from-[#FEF7E6] to-[#EBF3ED]/60 border border-[#B08D57]/40 space-y-2">
-            <div className="flex items-center justify-between text-xs font-semibold text-[#3B2F2F]">
+        {/* Active / Completed Job Display */}
+        {activeJob && activeJob.status !== 'error' && (
+          <div className="p-4 rounded-2xl bg-gradient-to-r from-[#FEF7E6] to-[#EBF3ED]/60 border border-[#B08D57]/40 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-[#3B2F2F]">
               <span className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-[#D97706] animate-spin" />
-                {progressMsg}
+                <Sparkles
+                  className={`w-4 h-4 text-[#D97706] ${isJobRunning ? 'animate-spin' : ''}`}
+                />
+                {activeJob.progressMsg}
               </span>
               <span className="text-[#B45309]">
-                {status === 'extracting'
-                  ? 'Step 1/2'
-                  : status === 'generating_pass1'
-                  ? 'Step 2/2'
-                  : 'Done'}
+                {activeJob.status === 'extracting'
+                  ? 'Step 1/2 · Safe to switch tabs'
+                  : activeJob.status === 'generating'
+                  ? 'Step 2/2 · Safe to switch tabs'
+                  : 'Complete'}
               </span>
             </div>
             <div className="w-full h-2.5 rounded-full bg-white overflow-hidden border border-[#E8DCC8]">
               <div
                 className="h-full bg-gradient-to-r from-[#D97706] via-[#B08D57] to-[#4E7A58] transition-all duration-300 rounded-full"
-                style={{
-                  width:
-                    status === 'extracting'
-                      ? '40%'
-                      : status === 'generating_pass1'
-                      ? '82%'
-                      : '100%',
-                }}
+                style={{ width: `${activeJob.progressPct}%` }}
               />
             </div>
+
+            {activeJob.status === 'completed' && activeJob.material && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <span className="text-xs text-[#4E7A58] font-medium">
+                  Saved to your library!
+                </span>
+                <div className="flex items-center gap-2">
+                  {activeJob.mcqs && activeJob.mcqs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenGeneratedQuiz(activeJob.mcqs!, activeJob.material!)}
+                      className="px-3.5 py-1.5 rounded-lg bg-[#D97706] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Start Quiz ({activeJob.mcqs.length} Qs)
+                    </button>
+                  )}
+                  {activeJob.material.flashcardCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenGeneratedFlashcards(activeJob.material!)}
+                      className="px-3.5 py-1.5 rounded-lg bg-[#4E7A58] text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Open Flashcards ({activeJob.material.flashcardCount})
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1040,13 +1164,13 @@ Late-phase LTP requires gene transcription and de novo protein synthesis regulat
         <div className="pt-2 flex items-center justify-end">
           <button
             type="button"
-            onClick={handleStartGeneration}
-            disabled={status !== 'idle' && status !== 'error'}
+            onClick={handleSubmit}
+            disabled={isJobRunning}
             className="w-full sm:w-auto px-8 py-3.5 rounded-xl bg-gradient-to-r from-[#B08D57] via-[#C17D3C] to-[#D97706] hover:opacity-95 disabled:opacity-50 text-white font-semibold text-sm shadow-sm transition-all flex items-center justify-center gap-2.5 cursor-pointer"
           >
             <Sparkles className="w-4 h-4" />
-            {status !== 'idle' && status !== 'error'
-              ? 'Generating...'
+            {isJobRunning
+              ? 'Generating in background...'
               : generationMode === 'flashcards'
               ? `Generate ${numFlashcards} Flashcards`
               : generationMode === 'both'

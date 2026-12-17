@@ -10,6 +10,7 @@ import {
   Flame,
   Feather,
   BookmarkCheck,
+  Loader2,
 } from 'lucide-react';
 import { UserProfile } from '../types';
 
@@ -21,6 +22,7 @@ interface SidebarProps {
   user: UserProfile | null;
   mistakeCount: number;
   remainingChats: number;
+  isGenerating?: boolean;
   onOpenSettings: () => void;
 }
 
@@ -30,6 +32,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   user,
   mistakeCount,
   remainingChats,
+  isGenerating = false,
   onOpenSettings,
 }) => {
   const navItems = [
@@ -107,6 +110,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-[#FDECE6] text-[#B45339]">
                   {item.badge}
                 </span>
+              )}
+
+              {item.id === 'upload' && isGenerating && (
+                <Loader2 className="w-4 h-4 text-[#D97706] animate-spin shrink-0" />
               )}
 
               {item.pill !== undefined && (

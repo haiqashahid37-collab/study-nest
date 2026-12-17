@@ -1,5 +1,11 @@
 import { MCQ, Flashcard, TutorMessage } from '../types';
 
+export interface ApiFileInput {
+  fileData: string;
+  mimeType: string;
+  fileName?: string;
+}
+
 async function parseJsonResponse(res: Response, fallbackMessage: string): Promise<any> {
   const rawText = await res.text();
   let data: any = null;
@@ -17,7 +23,7 @@ async function parseJsonResponse(res: Response, fallbackMessage: string): Promis
         const healthJson = healthText.trim() ? JSON.parse(healthText) : null;
         if (!healthRes.ok || !healthJson?.ok) {
           throw new Error(
-            'Backend API server is not running on this deployment (HTTP 404). Make sure the app is published as a full-stack Node server (npm run build + npm start), not static-only hosting.'
+            'Backend API server is not running on this deployment (HTTP 404). Make sure Netlify functions or the full-stack Node server is deployed with GEMINI_API_KEY configured.'
           );
         }
       } catch (healthErr: any) {
@@ -25,7 +31,7 @@ async function parseJsonResponse(res: Response, fallbackMessage: string): Promis
           throw healthErr;
         }
         throw new Error(
-          'Backend API server is unreachable on this deployment (HTTP 404). Make sure the app is published as a full-stack Node server (npm run build + npm start), not static-only hosting.'
+          'Backend API server is unreachable on this deployment (HTTP 404). Make sure Netlify functions or the full-stack Node server is deployed with GEMINI_API_KEY configured.'
         );
       }
     }
@@ -44,11 +50,12 @@ async function parseJsonResponse(res: Response, fallbackMessage: string): Promis
 }
 
 export const ApiService = {
-  // Extract text and summary from uploaded PDF or image
+  // Extract text and summary from uploaded PDF or 1-5 images
   async extractContent(params: {
-    fileData: string;
-    mimeType: string;
-    fileName: string;
+    fileData?: string;
+    mimeType?: string;
+    fileName?: string;
+    files?: ApiFileInput[];
   }): Promise<{ extractedText: string; summary: string; topics: string[] }> {
     const res = await fetch('/api/extract-content', {
       method: 'POST',
@@ -69,6 +76,7 @@ export const ApiService = {
     topicFocus?: string;
     fileData?: string;
     mimeType?: string;
+    files?: ApiFileInput[];
     customApiKey?: string;
   }): Promise<MCQ[]> {
     const res = await fetch('/api/generate-mcqs', {
@@ -90,6 +98,7 @@ export const ApiService = {
     topicFocus?: string;
     fileData?: string;
     mimeType?: string;
+    files?: ApiFileInput[];
     customApiKey?: string;
   }): Promise<Flashcard[]> {
     const res = await fetch('/api/generate-flashcards', {
