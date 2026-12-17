@@ -84,6 +84,17 @@ export async function createInteractionWithFallback(
         /403|PERMISSION_DENIED|API_KEY_INVALID|API key not valid/i.test(msg);
 
       if (isForbidden) {
+        // Try direct model generateContent fallback before giving up
+        try {
+          const directRes = await gemini.models.generateContent({
+            model: 'gemini-2.5-flash',
+            contents: typeof params.input === 'string' ? params.input : JSON.stringify(params.input),
+          });
+          if (directRes && directRes.text) {
+            return { output_text: directRes.text };
+          }
+        } catch {}
+
         throw new Error(
           'API key error (HTTP 403 Permission Denied): Please check your GEMINI_API_KEY in Settings > Secrets or ensure your billing/API key has permissions for Gemini.'
         );
